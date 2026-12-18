@@ -1,0 +1,201 @@
+import argparse
+import asyncio
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import re
+import sys
+import time
+from zipfile import BadZipFile
+from .events import RUNTIME, desired, hook, hook_config, report
+
+CONFIG = RUNTIME/'config.json'
+STATES = ('working', 'attention', 'idle')
+ADDRESS_RE = re.compile(r'(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}')
+
+def save(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging = path.with_suffix('.tmp')
+    staging.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    staging.replace(path)
+
+def config():
+    if not CONFIG.exists():
+        raise ValueError('请先运行 init 配置本机地址和日志路径')
+    return json.loads(CONFIG.read_text(encoding='utf-8'))
+
+def configure(address, log_zip, transport):
+    from .credentials import read_key
+    if not ADDRESS_RE.fullmatch(address):
+        raise ValueError('请输入 scan 输出的 MAC 地址')
+    path = Path(log_zip).resolve(strict=True)
+    read_key(path)
+    values = config() if CONFIG.exists() else {}
+    if values.get('address') != address.upper():
+        values.pop('faces', None)
+    values.update(address=address.upper(), log_zip=str(path), transport=transport)
+    save(CONFIG, values)
+
+@contextmanager
+def band_lock():
+    import msvcrt
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    with (RUNTIME/'bluetooth.lock').open('a+b') as f:
+        f.seek(0)
+        if not f.read(1):
+            f.write(b'0')
+            f.flush()
+        f.seek(0)
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise RuntimeError('已有程序占用手环，请先停止另一实例') from None
+        try:
+            yield
+        finally:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+async def device_command(args):
+    from .client import Band
+    from .credentials import read_key
+    values = config()
+    async with Band(values, read_key(values['log_zip'])) as band:
+        if args.command == 'probe':
+            print(json.dumps({**band.info, 'battery':await band.battery(), 'watchfaces':await band.faces()}, ensure_ascii=False, indent=2))
+        elif args.command == 'faces':
+            print(json.dumps(await band.faces(), ensure_ascii=False, indent=2))
+        elif args.command == 'map':
+            mapping = {s: getattr(args, s) for s in STATES}
+            installed = {f['id'] for f in await band.faces()}
+            if len(set(mapping.values())) != 3 or not set(mapping.values()) <= installed:
+                raise ValueError('请提供三张不同且已安装的表盘 ID')
+            values['faces'] = mapping
+            save(CONFIG, values)
+            print('已保存表盘映射；颜色取决于你选择的表盘，请目视核对')
+        elif args.command == 'test':
+            mapping = values.get('faces',{})
+            if set(mapping) != set(STATES):
+                raise ValueError('请先通过 map 配置三张表盘')
+            original = next((f['id'] for f in await band.faces() if f['active']), None)
+            if original is None:
+                raise RuntimeError('手环未报告当前表盘，无法在测试结束后恢复')
+            verified = []
+            try:
+                for state in STATES:
+                    await band.select(mapping[state])
+                    verified.append(state)
+                    print(f'{state}: 手环已读回确认；请目视核对颜色', flush=True)
+                    await asyncio.sleep(4)
+            finally:
+                await band.select(original)
+            save(RUNTIME/'verification.json', {'time':time.time(), 'device':band.info,
+                                                'verified':verified, 'faces':mapping})
+
+async def run_service():
+    import os
+    from bleak.exc import BleakError
+    from .client import Band
+    from .credentials import read_key
+    stop_file = RUNTIME / f'stop-{os.getpid()}'
+    backoff = 1
+    status = {'pid':os.getpid(), 'connection':'disconnected', 'desired':None, 'applied':None, 'error':None}
+    def update(**fields):
+        status.update(fields)
+        status['updatedAt'] = time.time()
+        save(RUNTIME/'status.json',status)
+    try:
+        while not stop_file.exists():
+            try:
+                values = config()
+                faces = values.get('faces',{})
+                if set(faces) != set(STATES):
+                    raise ValueError('缺少表盘映射，请先执行 map')
+                update(connection='connecting', applied=None, error=None, desired=desired())
+                async with Band(values, read_key(values['log_zip'])) as band:
+                    backoff = 1
+                    update(connection='connected', device=band.info)
+                    heartbeat = 0
+                    while not stop_file.exists():
+                        state = desired()
+                        update(desired=state)
+                        if state is not None and state != status['applied']:
+                            await band.select(faces[state])
+                            update(applied=state)
+                        if time.monotonic()-heartbeat > 20:
+                            update(battery=await band.battery())
+                            heartbeat = time.monotonic()
+                        await asyncio.sleep(1)
+            except (OSError, RuntimeError, TimeoutError, ValueError, BadZipFile, BleakError) as e:
+                update(connection='disconnected', applied=None, error=f'{type(e).__name__}: {e}')
+                print(status['error'], file=sys.stderr, flush=True)
+                for _ in range(backoff):
+                    if stop_file.exists():
+                        break
+                    await asyncio.sleep(1)
+                backoff = min(15,backoff*2)
+    finally:
+        update(connection='stopped',applied=None)
+        stop_file.unlink(missing_ok=True)
+
+def main():
+    parser = argparse.ArgumentParser(description='Windows 小米手环 9 / Codex 状态灯（实验版）')
+    commands = parser.add_subparsers(dest='command',required=True)
+    init = commands.add_parser('init')
+    init.add_argument('--address',required=True)
+    init.add_argument('--log-zip',type=Path,required=True)
+    init.add_argument('--transport',choices=['ble','spp'],default='ble')
+    for name in ('scan','probe','faces','test','run','status','hook','hooks','gui'):
+        commands.add_parser(name)
+    for name in ('pairing', 'pair'):
+        pairing = commands.add_parser(name)
+        pairing.add_argument('--address', required=True)
+    mapping = commands.add_parser('map')
+    for state in ('working','attention','idle'):
+        mapping.add_argument('--'+state,required=True)
+    event = commands.add_parser('report')
+    event.add_argument('session')
+    event.add_argument('state',choices=['working','attention','idle','clear'])
+    args = parser.parse_args()
+    if args.command == 'init':
+        with band_lock():
+            configure(args.address, args.log_zip, args.transport)
+        print('本机配置已保存；配对密钥未写入配置文件')
+    elif args.command in ('pairing', 'pair'):
+        from .pairing import inspect_pairing
+        if not ADDRESS_RE.fullmatch(args.address):
+            raise ValueError('请输入 scan 输出的 MAC 地址')
+        with band_lock():
+            result = asyncio.run(inspect_pairing(args.address, request=args.command == 'pair'))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif args.command == 'scan':
+        from bleak import BleakScanner
+        async def scan():
+            found = await BleakScanner.discover(timeout=12,return_adv=True)
+            candidates = [{'address':d.address,'name':a.local_name or d.name,'rssi':a.rssi} for d,a in found.values() if 'band' in (a.local_name or d.name or '').lower()]
+            print(json.dumps(candidates,ensure_ascii=False,indent=2))
+        asyncio.run(scan())
+    elif args.command == 'hook':
+        hook()
+    elif args.command == 'gui':
+        from .gui import main as show
+        show()
+    elif args.command == 'hooks':
+        print(json.dumps(hook_config(),ensure_ascii=False,indent=2))
+    elif args.command == 'report':
+        report(args.session,args.state)
+    elif args.command == 'status':
+        path = RUNTIME/'status.json'
+        print(path.read_text(encoding='utf-8') if path.exists() else '服务尚未写入状态')
+    else:
+        with band_lock():
+            asyncio.run(run_service() if args.command == 'run' else device_command(args))
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except Exception as error:
+        print(f'{type(error).__name__}: {error}',file=sys.stderr)
+        raise SystemExit(1)

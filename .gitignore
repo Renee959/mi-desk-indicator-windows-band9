@@ -1,0 +1,9 @@
+.venv/
+runtime/
+__pycache__/
+*.py[cod]
+*.zip
+device.json
+*log.zip
+.env
+.pytest_cache/
