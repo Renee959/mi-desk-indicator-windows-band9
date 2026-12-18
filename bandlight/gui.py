@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 import tkinter as tk
+import uuid
 from tkinter import filedialog, messagebox, ttk
 
 from .events import PYTHON, ROOT, RUNTIME, hook_config
@@ -26,6 +27,8 @@ class Panel:
         self.messages = queue.Queue()
         self.busy = False
         self.process = None
+        self.runner = None
+        self.child_pid = None
         self.external_pid = None
         self.closing = False
         self.address = tk.StringVar()
@@ -236,14 +239,17 @@ class Panel:
 
     def start_service(self, _):
         RUNTIME.mkdir(parents=True, exist_ok=True)
+        self.runner = uuid.uuid4().hex
+        self.child_pid = None
+        environment = dict(os.environ, BANDLIGHT_RUNNER_ID=self.runner)
         with (RUNTIME/'service.log').open('ab') as log:
             self.process = subprocess.Popen([str(PYTHON),'-X','utf8','-m','bandlight','run'],
                                             cwd=ROOT, stdout=log, stderr=log,
-                                            creationflags=subprocess.CREATE_NO_WINDOW)
+                                            creationflags=subprocess.CREATE_NO_WINDOW, env=environment)
         self.connection.set('正在启动状态灯服务')
 
     def stop_service(self):
-        pid = self.process.pid if self.own_service_running() else self.external_pid
+        pid = self.child_pid if self.own_service_running() else self.external_pid
         if pid is not None:
             (RUNTIME/f'stop-{pid}').touch()
             self.action.set('正在停止并释放蓝牙连接…')
@@ -252,7 +258,7 @@ class Panel:
         working = self.busy or self.service_running()
         for button in (self.scan, self.pair, self.check_pair, self.probe, self.test, self.install, self.start):
             button.configure(state='disabled' if working else 'normal')
-        self.stop.configure(state='normal' if self.service_running() else 'disabled')
+        self.stop.configure(state='normal' if self.child_pid or self.external_pid else 'disabled')
 
     def poll(self):
         try:
@@ -274,7 +280,8 @@ class Panel:
         self.external_pid = None
         try:
             status = json.loads((RUNTIME/'status.json').read_text(encoding='utf-8'))
-            owned = self.process is not None and status['pid'] == self.process.pid
+            owned = self.process is not None and status.get('runner') == self.runner
+            self.child_pid = status['pid'] if owned and self.own_service_running() else None
             external = not owned and status['connection'] != 'stopped' and time.time() - status['updatedAt'] < 55
             if external:
                 self.external_pid = status['pid']
@@ -310,6 +317,14 @@ class Panel:
         deadline = time.monotonic()+25
         def finish():
             if self.own_service_running() and time.monotonic() < deadline:
+                if not self.child_pid:
+                    try:
+                        status = json.loads((RUNTIME/'status.json').read_text(encoding='utf-8'))
+                        if status.get('runner') == self.runner:
+                            self.child_pid = status['pid']
+                            self.stop_service()
+                    except (OSError, ValueError, KeyError):
+                        pass
                 self.root.after(200, finish)
             else:
                 if self.own_service_running():

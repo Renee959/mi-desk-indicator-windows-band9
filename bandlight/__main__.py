@@ -112,8 +112,11 @@ async def run_service():
     from .client import Band
     from .credentials import read_key
     stop_file = RUNTIME / f'stop-{os.getpid()}'
+    runner = os.environ.get('BANDLIGHT_RUNNER_ID')
     backoff = 1
     status = {'pid':os.getpid(), 'connection':'disconnected', 'desired':None, 'applied':None, 'error':None}
+    if runner:
+        status['runner'] = runner
     def update(**fields):
         status.update(fields)
         status['updatedAt'] = time.time()
