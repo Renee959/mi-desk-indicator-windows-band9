@@ -5,6 +5,7 @@ import os
 import struct
 import zlib
 from contextlib import suppress
+from collections import deque
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from . import xiaomi_pb2 as pb
 from .crypto import Session
@@ -19,6 +20,7 @@ class Band:
         self.transport = BleV2() if config.get('transport', 'ble') == 'ble' else NativeSpp()
         self.seq = 0
         self.session = None
+        self.media_events = deque(maxlen=32)
     async def __aenter__(self):
         stage = '建立蓝牙会话'
         try:
@@ -71,12 +73,8 @@ class Band:
         key = self.session.decryption_key if decrypt else self.session.encryption_key
         return Cipher(algorithms.AES(key), modes.CTR(key)).encryptor().update(data)
     async def request(self, command, encrypted=True):
-        payload = command.SerializeToString()
-        if encrypted:
-            payload = self.crypt(payload)
-        body = bytes([1, 2 if encrypted else 1]) + payload
         log.debug('发送命令 %d/%d (seq=%d)', command.type, command.subtype, self.seq)
-        await self.send_data(body)
+        await self.send_command(command, encrypted=encrypted)
         deadline = asyncio.get_running_loop().time()+10
         while True:
             remaining = deadline-asyncio.get_running_loop().time()
@@ -98,9 +96,17 @@ class Band:
                 raise RuntimeError(f'手环拒绝认证: status={reply.auth.status}')
             return reply
 
+    async def send_command(self, command, *, encrypted=True):
+        payload = command.SerializeToString()
+        if encrypted:
+            payload = self.crypt(payload)
+        return await self.send_data(bytes([1, 2 if encrypted else 1])+payload)
+
     async def send_data(self, body):
-        await self.transport.send(frame(3, self.seq, body))
+        seq = self.seq
+        await self.transport.send(frame(3, seq, body))
         self.seq = (self.seq + 1) & 255
+        return seq
 
     async def receive_command(self, kind, seq, response):
         if kind != 3:
@@ -113,7 +119,32 @@ class Band:
             if self.session is None:
                 return None
             raw = self.crypt(raw, decrypt=True)
-        return pb.Command.FromString(raw)
+        command = pb.Command.FromString(raw)
+        if command.type == 18 and command.subtype in (0, 2):
+            self.media_events.append(command)
+        return command
+
+    async def poll_events(self, timeout=.2):
+        try:
+            packet = await self.transport.receive(timeout)
+        except TimeoutError:
+            return
+        await self.receive_command(*packet)
+
+    async def deliver(self, command, timeout=3):
+        """Wait for a matching transport ACK. The device owns alert display/vibration."""
+        sent = await self.send_command(command)
+        deadline = asyncio.get_running_loop().time() + timeout
+        while (remaining := deadline - asyncio.get_running_loop().time()) > 0:
+            kind, seq, body = await self.transport.receive(remaining)
+            if kind == 1 and seq == sent:
+                return
+            reply = await self.receive_command(kind, seq, body)
+            if reply is not None and (reply.type, reply.subtype) == (command.type, command.subtype):
+                if reply.HasField('status') and reply.status != 0:
+                    raise RuntimeError(f'手环拒绝通知，状态 {reply.status}')
+                return
+        raise TimeoutError('手环未确认通知数据包')
 
     async def install_face(self, face_id, name, data):
         if not isinstance(self.transport, NativeSpp):

@@ -9,7 +9,8 @@ import tkinter as tk
 import uuid
 from tkinter import filedialog, messagebox, ttk
 
-from .events import PYTHON, ROOT, RUNTIME, hook_config
+from .events import PYTHON, ROOT, RUNTIME, aggregate, enqueue, hook_config, sessions
+from .wrist import overview
 
 COLORS = {
     'working': ('工作中 · 黄', '#a4600a'),
@@ -36,6 +37,7 @@ class Panel:
         self.transport = tk.StringVar(value='spp')
         self.pairing = tk.StringVar(value='尚未检查')
         self.connection = tk.StringVar(value='服务未启动')
+        self.summary = tk.StringVar(value='暂无会话状态')
         self.action = tk.StringVar(value='先扫描手环，选择小米运动健康日志 ZIP，然后验证认证。')
         self.mapping = {state: tk.StringVar() for state in COLORS}
         self.faces = {}
@@ -100,11 +102,24 @@ class Panel:
         self.stop.pack(side='left', padx=(0, 8))
         ttk.Button(controls, text='复制 Codex Hooks', command=self.copy_hooks).pack(side='left')
         ttk.Label(panel, textvariable=self.connection, style='Section.TLabel', wraplength=620).grid(row=13, column=0, columnspan=4, sticky='w')
-        ttk.Label(panel, textvariable=self.action, wraplength=620).grid(row=14, column=0, columnspan=4, sticky='w', pady=(5, 8))
+        quick = ttk.Frame(panel)
+        quick.grid(row=14, column=0, columnspan=4, sticky='ew', pady=(5, 4))
+        ttk.Button(quick, text='测试腕上提醒', command=self.test_alert).pack(side='right', padx=(8,0))
+        ttk.Button(quick, text='发送会话总览', command=self.send_overview).pack(side='right')
+        ttk.Label(quick, textvariable=self.summary).pack(side='left')
+        ttk.Label(panel, textvariable=self.action, wraplength=620).grid(row=15, column=0, columnspan=4, sticky='w', pady=(5, 8))
         self.notes = tk.Text(panel, height=5, relief='flat', padx=9, pady=6, bg='#fff', fg='#28374d',
                              wrap='word', font=('Microsoft YaHei UI', 10), state='disabled')
-        self.notes.grid(row=15, column=0, columnspan=4, sticky='nsew')
-        panel.rowconfigure(15, weight=1)
+        self.notes.grid(row=16, column=0, columnspan=4, sticky='nsew')
+        panel.rowconfigure(16, weight=1)
+
+    def test_alert(self):
+        enqueue('test','收到这条消息即表示手环通知已连接')
+        self.action.set('提醒已排队，请观察手环提示和振动。')
+
+    def send_overview(self):
+        enqueue('overview',overview(aggregate(sessions())[1]))
+        self.action.set('已排队发送会话总览。')
 
     def load_configuration(self):
         try:
@@ -300,8 +315,15 @@ class Panel:
         expected = COLORS.get(status.get('desired'), ('—',))[0]
         confirmed = COLORS.get(status.get('applied'), ('—',))[0]
         self.connection.set(f'{connection}  /  目标 {expected}  /  手环已确认 {confirmed}')
+        self.summary.set(overview(status.get('counts',{'working':0,'attention':0,'idle':0,'failed':0})))
         if status.get('error'):
             self.action.set(status['error'])
+        elif status.get('notification_error'):
+            self.action.set(status['notification_error'])
+        elif status.get('muted'):
+            self.action.set('腕上自动提醒已暂停。手环音乐页点播放可恢复。')
+        elif status.get('last_control'):
+            self.action.set(status['last_control'])
         elif status['connection'] == 'connected':
             self.action.set('服务正在接收 Codex Hooks 事件。')
 

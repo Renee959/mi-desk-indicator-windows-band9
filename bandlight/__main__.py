@@ -8,7 +8,8 @@ import re
 import sys
 import time
 from zipfile import BadZipFile
-from .events import RUNTIME, desired, hook, hook_config, report
+from .events import (RUNTIME, aggregate, alert_sent, desired, enqueue, hook,
+                     hook_config, pending_alert, report, retry_alert, sessions)
 
 CONFIG = RUNTIME/'config.json'
 STATES = ('working', 'attention', 'idle')
@@ -111,12 +112,14 @@ async def run_service():
     from bleak.exc import BleakError
     from .client import Band
     from .credentials import read_key
+    from .wrist import Wrist, notification
     stop_file = RUNTIME / f'stop-{os.getpid()}'
     runner = os.environ.get('BANDLIGHT_RUNNER_ID')
     backoff = 1
     status = {'pid':os.getpid(), 'connection':'disconnected', 'desired':None, 'applied':None, 'error':None}
     if runner:
         status['runner'] = runner
+    wrist = Wrist()
     def update(**fields):
         status.update(fields)
         status['updatedAt'] = time.time()
@@ -133,16 +136,54 @@ async def run_service():
                     backoff = 1
                     update(connection='connected', device=band.info)
                     heartbeat = 0
+                    recent_send = 0
+                    last_refresh = 0
+                    music_view = None
                     while not stop_file.exists():
-                        state = desired()
-                        update(desired=state)
+                        entries = sessions()
+                        state, counts = aggregate(entries)
+                        state = state or 'idle'
+                        current = wrist.current(entries)
+                        update(desired=state, counts=counts, muted=wrist.muted,
+                               selected=current['project'] if current else None,
+                               last_control=wrist.last_control)
                         if state is not None and state != status['applied']:
                             await band.select(faces[state])
                             update(applied=state)
                         if time.monotonic()-heartbeat > 20:
                             update(battery=await band.battery())
                             heartbeat = time.monotonic()
-                        await asyncio.sleep(1)
+                        if time.monotonic()-recent_send >= 2:
+                            item = pending_alert(manual_only=wrist.muted)
+                            if item:
+                                recent_send = time.monotonic()
+                                try:
+                                    await band.deliver(notification(item))
+                                except (RuntimeError, TimeoutError) as error:
+                                    retry_alert(item['event_key'])
+                                    update(notification_error=str(error) or '手环未确认通知')
+                                else:
+                                    alert_sent(item['event_key'])
+                                    update(last_notification=item['kind'], notification_error=None)
+                        deadline = time.monotonic()+.75
+                        while (remaining := deadline-time.monotonic()) > 0:
+                            await band.poll_events(min(.18,remaining))
+                            while band.media_events:
+                                command = band.media_events.popleft()
+                                if command.subtype == 0:
+                                    update(music_request_at=time.time())
+                                if wrist.handle(command, entries):
+                                    await band.send_command(wrist.music_state(entries))
+                                    if command.subtype == 2:
+                                        update(last_media=command.music.mediaKey.key,
+                                               last_media_at=time.time(), last_control=wrist.last_control)
+                                    last_refresh = time.monotonic()
+                                    music_view = (counts, wrist.selected, wrist.muted)
+                        new_view = (counts, wrist.selected, wrist.muted)
+                        if music_view is not None and new_view != music_view and time.monotonic()-last_refresh >= 2:
+                            await band.send_command(wrist.music_state(entries))
+                            music_view = new_view
+                            last_refresh = time.monotonic()
             except (OSError, RuntimeError, TimeoutError, ValueError, BadZipFile, BleakError) as e:
                 update(connection='disconnected', applied=None, error=f'{type(e).__name__}: {e}')
                 print(status['error'], file=sys.stderr, flush=True)
@@ -162,7 +203,8 @@ def main():
     init.add_argument('--address',required=True)
     init.add_argument('--log-zip',type=Path,required=True)
     init.add_argument('--transport',choices=['ble','spp'],default='spp')
-    for name in ('scan','faces','install-faces','test','run','status','hook','hooks','gui'):
+    for name in ('scan','faces','install-faces','test','run','status','hook','hooks','gui',
+                 'test-notification','send-overview','overview'):
         commands.add_parser(name)
     probe = commands.add_parser('probe')
     probe.add_argument('--transport', choices=['ble', 'spp'])
@@ -203,6 +245,17 @@ def main():
         asyncio.run(scan())
     elif args.command == 'hook':
         hook()
+    elif args.command in ('test-notification','send-overview','overview'):
+        from .wrist import overview
+        state, counts = aggregate(sessions())
+        if args.command == 'test-notification':
+            enqueue('test','收到这条消息即表示手环通知已连接')
+            print('已排队。确认手环是否弹出通知并振动。')
+        elif args.command == 'send-overview':
+            enqueue('overview',overview(counts))
+            print('会话总览已排队')
+        else:
+            print(json.dumps({'overall':state, 'counts':counts}, ensure_ascii=False))
     elif args.command == 'gui':
         from .gui import main as show
         show()
