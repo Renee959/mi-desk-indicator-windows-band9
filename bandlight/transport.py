@@ -1,7 +1,12 @@
 import asyncio
 import ctypes
+import logging
 import select
+from uuid import UUID
 from .protocol import Decoder
+from .windows_scan import refresh_device
+
+log = logging.getLogger('bandlight.client')
 
 class BleV2:
     async def connect(self, address):
@@ -39,7 +44,7 @@ class BleV2:
             await self.client.disconnect()
 
 class NativeSpp:
-    """Use native WinSock channel 5; do not depend on COM/SDP discovery."""
+    """Use native WinSock, with the same fallback order as AstroBox."""
     async def connect(self, address):
         self.decoder = Decoder()
         self.pending = []
@@ -60,13 +65,35 @@ class NativeSpp:
         if self.ws.WSAStartup(0x0202, startup):
             raise OSError('WSAStartup failed')
         self.started = True
+        errors = []
+        for name, channel, service in (
+            ('通道 5', 5, None),
+            ('主动搜索后重试通道 5', 5, None),
+            ('通道 1', 1, None),
+            ('SPP 服务发现', 0xffffffff, UUID('00001101-0000-1000-8000-00805f9b34fb')),
+        ):
+            try:
+                if name == '主动搜索后重试通道 5':
+                    log.info('首次直连失败，主动搜索经典蓝牙设备')
+                    await asyncio.to_thread(refresh_device, address)
+                await self.connect_socket(address, channel, service)
+                self.endpoint = name
+                return
+            except OSError as error:
+                errors.append(f'{name} {error}')
+                self.close_socket()
+        raise OSError('；'.join(errors))
+
+    async def connect_socket(self, address, channel, service):
         self.sock = self.ws.socket(32, 1, 3)
         if self.sock == ctypes.c_size_t(-1).value:
-            raise OSError('RFCOMM socket failed')
+            raise OSError(f'无法创建 RFCOMM socket ({self.ws.WSAGetLastError()})')
         class Address(ctypes.Structure):
             _pack_ = 1
             _fields_ = [('family', ctypes.c_ushort), ('address', ctypes.c_ulonglong), ('uuid', ctypes.c_ubyte*16), ('port', ctypes.c_ulong)]
-        addr = Address(family=32, address=int(address.replace(':',''), 16), port=5)
+        addr = Address(family=32, address=int(address.replace(':',''), 16), port=channel)
+        if service is not None:
+            addr.uuid[:] = service.bytes_le
         mode = ctypes.c_ulong(1)
         if self.ws.ioctlsocket(self.sock, -2147195266, ctypes.byref(mode)):
             raise OSError(f'无法设置 RFCOMM socket 模式: {self.ws.WSAGetLastError()}')
@@ -74,13 +101,15 @@ class NativeSpp:
         if result and self.ws.WSAGetLastError() not in (10035, 10036):
             raise OSError(f'RFCOMM connect: {self.ws.WSAGetLastError()}')
         if result:
-            _, writable, failed = await asyncio.to_thread(select.select, [], [self.sock], [self.sock], 15)
+            _, writable, failed = await asyncio.to_thread(select.select, [], [self.sock], [self.sock], 9)
+            if not writable and not failed:
+                raise OSError('连接超时')
             error = ctypes.c_int()
             size = ctypes.c_int(ctypes.sizeof(error))
             if self.ws.getsockopt(self.sock, 0xffff, 0x1007, ctypes.byref(error), ctypes.byref(size)):
                 raise OSError(f'RFCOMM 查询失败: {self.ws.WSAGetLastError()}')
             if failed or not writable or error.value:
-                raise OSError(f'RFCOMM channel 5 连接失败或超时: {error.value}')
+                raise OSError(f'连接失败 ({error.value})')
     async def send(self, data):
         offset = 0
         end = asyncio.get_running_loop().time()+10
@@ -107,10 +136,13 @@ class NativeSpp:
                     raise OSError('RFCOMM connection closed')
                 self.pending.extend(self.decoder.feed(buf.raw[:size]))
         return self.pending.pop(0)
-    async def close(self):
+    def close_socket(self):
         if self.sock is not None and self.sock != ctypes.c_size_t(-1).value:
             self.ws.closesocket(self.sock)
-            self.sock = None
+        self.sock = None
+
+    async def close(self):
+        self.close_socket()
         if self.started:
             self.ws.WSACleanup()
             self.started = False

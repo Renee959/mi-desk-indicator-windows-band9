@@ -26,10 +26,11 @@ class Panel:
         self.messages = queue.Queue()
         self.busy = False
         self.process = None
+        self.external_pid = None
         self.closing = False
         self.address = tk.StringVar()
         self.log_zip = tk.StringVar()
-        self.transport = tk.StringVar(value='ble')
+        self.transport = tk.StringVar(value='spp')
         self.pairing = tk.StringVar(value='尚未检查')
         self.connection = tk.StringVar(value='服务未启动')
         self.action = tk.StringVar(value='先扫描手环，选择小米运动健康日志 ZIP，然后验证认证。')
@@ -88,6 +89,8 @@ class Panel:
         controls.grid(row=12, column=0, columnspan=4, sticky='w', pady=(12, 9))
         self.test = ttk.Button(controls, text='验证三色切换', command=lambda: self.save_map(test=True))
         self.test.pack(side='left', padx=(0, 8))
+        self.install = ttk.Button(controls, text='安装三色表盘', command=self.install_faces)
+        self.install.pack(side='left', padx=(0, 8))
         self.start = ttk.Button(controls, text='启动状态灯', style='Primary.TButton', command=lambda: self.save_map(test=False))
         self.start.pack(side='left', padx=(0, 8))
         self.stop = ttk.Button(controls, text='停止', command=self.stop_service)
@@ -107,7 +110,7 @@ class Panel:
             return
         self.address.set(data.get('address', ''))
         self.log_zip.set(data.get('log_zip', ''))
-        self.transport.set(data.get('transport', 'ble'))
+        self.transport.set(data.get('transport', 'spp'))
 
     def device_selected(self, _):
         self.address.set(self.address.get().split('  ', 1)[0])
@@ -161,6 +164,12 @@ class Panel:
         args = ['init', '--address', self.address.get().strip(), '--log-zip', self.log_zip.get().strip(),
                 '--transport', self.transport.get()]
         self.run('验证手环应用层认证', args, self.on_probe, then=['probe'])
+
+    def install_faces(self):
+        args = ['init', '--address', self.address.get().strip(), '--log-zip', self.log_zip.get().strip(),
+                '--transport', 'spp']
+        self.transport.set('spp')
+        self.run('安装三色表盘', args, lambda _: self.root.after(50, self.probe_band), then=['install-faces'])
 
     def on_probe(self, result):
         data = json.loads(result)
@@ -220,6 +229,9 @@ class Panel:
         self.update_buttons()
 
     def service_running(self):
+        return self.own_service_running() or self.external_pid is not None
+
+    def own_service_running(self):
         return self.process is not None and self.process.poll() is None
 
     def start_service(self, _):
@@ -231,13 +243,14 @@ class Panel:
         self.connection.set('正在启动状态灯服务')
 
     def stop_service(self):
-        if self.service_running():
-            (RUNTIME/f'stop-{self.process.pid}').touch()
+        pid = self.process.pid if self.own_service_running() else self.external_pid
+        if pid is not None:
+            (RUNTIME/f'stop-{pid}').touch()
             self.action.set('正在停止并释放蓝牙连接…')
 
     def update_buttons(self):
         working = self.busy or self.service_running()
-        for button in (self.scan, self.pair, self.check_pair, self.probe, self.test, self.start):
+        for button in (self.scan, self.pair, self.check_pair, self.probe, self.test, self.install, self.start):
             button.configure(state='disabled' if working else 'normal')
         self.stop.configure(state='normal' if self.service_running() else 'disabled')
 
@@ -257,16 +270,19 @@ class Panel:
             self.notes.configure(state='disabled')
         except queue.Empty:
             pass
-        if self.process is not None:
-            try:
-                status = json.loads((RUNTIME/'status.json').read_text(encoding='utf-8'))
-                if status['pid'] == self.process.pid:
-                    self.show_status(status)
-                elif not self.service_running():
-                    self.connection.set('服务未能启动，详情见 runtime/service.log')
-            except (OSError, ValueError, KeyError):
-                if not self.service_running():
-                    self.connection.set('服务已退出，详情见 runtime/service.log')
+        previous_external = self.external_pid
+        self.external_pid = None
+        try:
+            status = json.loads((RUNTIME/'status.json').read_text(encoding='utf-8'))
+            owned = self.process is not None and status['pid'] == self.process.pid
+            external = not owned and status['connection'] != 'stopped' and time.time() - status['updatedAt'] < 55
+            if external:
+                self.external_pid = status['pid']
+            if owned or external or previous_external == status['pid']:
+                self.show_status(status)
+        except (OSError, ValueError, KeyError):
+            if self.process is not None and not self.own_service_running():
+                self.connection.set('服务已退出，详情见 runtime/service.log')
         self.update_buttons()
         if not self.closing:
             self.root.after(300, self.poll)
@@ -286,17 +302,17 @@ class Panel:
         if self.busy:
             messagebox.showinfo('操作进行中', '请等当前操作结束后关闭窗口。')
             return
-        if not self.service_running():
+        if not self.own_service_running():
             self.root.destroy()
             return
         self.closing = True
         self.stop_service()
         deadline = time.monotonic()+25
         def finish():
-            if self.service_running() and time.monotonic() < deadline:
+            if self.own_service_running() and time.monotonic() < deadline:
                 self.root.after(200, finish)
             else:
-                if self.service_running():
+                if self.own_service_running():
                     self.process.terminate()
                 self.root.destroy()
         finish()

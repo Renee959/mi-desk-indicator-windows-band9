@@ -2,6 +2,7 @@ import argparse
 import asyncio
 from contextlib import contextmanager
 import json
+import logging
 from pathlib import Path
 import re
 import sys
@@ -60,11 +61,24 @@ async def device_command(args):
     from .client import Band
     from .credentials import read_key
     values = config()
+    if args.command == 'probe' and args.transport is not None:
+        values['transport'] = args.transport
     async with Band(values, read_key(values['log_zip'])) as band:
         if args.command == 'probe':
             print(json.dumps({**band.info, 'battery':await band.battery(), 'watchfaces':await band.faces()}, ensure_ascii=False, indent=2))
         elif args.command == 'faces':
             print(json.dumps(await band.faces(), ensure_ascii=False, indent=2))
+        elif args.command == 'install-faces':
+            from .color_faces import face_data
+            mapping = {}
+            for state in STATES:
+                face_id, name, data = face_data(state)
+                print(f'检查并安装 {name}…', flush=True)
+                await band.install_face(face_id, name, data)
+                mapping[state] = face_id
+                print(f'{name} 已获手环确认', flush=True)
+            values['faces'] = mapping
+            save(CONFIG, values)
         elif args.command == 'map':
             mapping = {s: getattr(args, s) for s in STATES}
             installed = {f['id'] for f in await band.faces()}
@@ -144,9 +158,12 @@ def main():
     init = commands.add_parser('init')
     init.add_argument('--address',required=True)
     init.add_argument('--log-zip',type=Path,required=True)
-    init.add_argument('--transport',choices=['ble','spp'],default='ble')
-    for name in ('scan','probe','faces','test','run','status','hook','hooks','gui'):
+    init.add_argument('--transport',choices=['ble','spp'],default='spp')
+    for name in ('scan','faces','install-faces','test','run','status','hook','hooks','gui'):
         commands.add_parser(name)
+    probe = commands.add_parser('probe')
+    probe.add_argument('--transport', choices=['ble', 'spp'])
+    probe.add_argument('--trace', action='store_true')
     for name in ('pairing', 'pair'):
         pairing = commands.add_parser(name)
         pairing.add_argument('--address', required=True)
@@ -157,6 +174,12 @@ def main():
     event.add_argument('session')
     event.add_argument('state',choices=['working','attention','idle','clear'])
     args = parser.parse_args()
+    if args.command == 'probe' and args.trace:
+        logger = logging.getLogger('bandlight.client')
+        logger.setLevel(logging.DEBUG)
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter('%(asctime)s %(message)s', datefmt='%H:%M:%S'))
+        logger.addHandler(handler)
     if args.command == 'init':
         with band_lock():
             configure(args.address, args.log_zip, args.transport)

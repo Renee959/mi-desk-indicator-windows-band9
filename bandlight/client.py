@@ -1,12 +1,17 @@
 import asyncio
+import hashlib
+import logging
 import os
 import struct
+import zlib
 from contextlib import suppress
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from . import xiaomi_pb2 as pb
 from .crypto import Session
 from .protocol import frame
 from .transport import BleV2, NativeSpp
+
+log = logging.getLogger(__name__)
 
 class Band:
     def __init__(self, config, key):
@@ -18,6 +23,7 @@ class Band:
         stage = '建立蓝牙会话'
         try:
             await self.transport.connect(self.config['address'])
+            log.info('蓝牙通道已打开：%s', getattr(self.transport, 'endpoint', 'BLE V2'))
             stage = '初始化手环协议'
             if isinstance(self.transport, BleV2):
                 await self.transport.send(bytes.fromhex('badcfe00c00300000100ef'))
@@ -35,6 +41,7 @@ class Band:
             self.session = Session.from_handshake(self.key, nonce, watch.nonce)
             if not self.session.watch_hmac_ok(nonce, watch.nonce, watch.hmac):
                 raise RuntimeError('认证 HMAC 校验失败，请核对日志来自同一只手环')
+            log.info('手环返回的认证校验通过')
             # Vela AuthDeviceInfo uses a float API level (wire type 5).
             device = b'\x08\x00\x15'+struct.pack('<f',36.0)+b'\x1a\x06PLZ110\x20\xe6\xad\x80\x0c\x2a\x02CN'
             request = pb.Command(type=1, subtype=27)
@@ -42,6 +49,7 @@ class Band:
             request.auth.authStep3.encryptedDeviceInfo = self.session.encrypt(device, 0)
             stage = '完成手环认证'
             await self.request(request, encrypted=False)
+            log.info('已收到认证完成回应并回送 ACK')
             stage = '读取设备型号和固件'
             info = await self.request(pb.Command(type=2, subtype=2))
             if info.system.deviceInfo.model != 'M2345B1':
@@ -67,8 +75,8 @@ class Band:
         if encrypted:
             payload = self.crypt(payload)
         body = bytes([1, 2 if encrypted else 1]) + payload
-        await self.transport.send(frame(3, self.seq, body))
-        self.seq = (self.seq+1) & 255
+        log.debug('发送命令 %d/%d (seq=%d)', command.type, command.subtype, self.seq)
+        await self.send_data(body)
         deadline = asyncio.get_running_loop().time()+10
         while True:
             remaining = deadline-asyncio.get_running_loop().time()
@@ -78,17 +86,10 @@ class Band:
                 kind, seq, response = await self.transport.receive(remaining)
             except TimeoutError:
                 raise TimeoutError(f'手环未回复命令 {command.type}/{command.subtype}') from None
-            if kind != 3:
+            reply = await self.receive_command(kind, seq, response)
+            if reply is None:
                 continue
-            await self.transport.send(frame(1, seq))
-            if len(response) < 2 or response[0] != 1:
-                continue
-            raw = response[2:]
-            if response[1] == 2:
-                if self.session is None:
-                    continue
-                raw = self.crypt(raw, decrypt=True)
-            reply = pb.Command.FromString(raw)
+            log.debug('收到回应 %d/%d (seq=%d)', reply.type, reply.subtype, seq)
             if (reply.type, reply.subtype) != (command.type, command.subtype):
                 continue
             if reply.HasField('status') and reply.status != 0:
@@ -96,6 +97,74 @@ class Band:
             if reply.type == 1 and reply.auth.HasField('status') and reply.auth.status != 0:
                 raise RuntimeError(f'手环拒绝认证: status={reply.auth.status}')
             return reply
+
+    async def send_data(self, body):
+        await self.transport.send(frame(3, self.seq, body))
+        self.seq = (self.seq + 1) & 255
+
+    async def receive_command(self, kind, seq, response):
+        if kind != 3:
+            return None
+        await self.transport.send(frame(1, seq))
+        if len(response) < 2 or response[0] != 1:
+            return None
+        raw = response[2:]
+        if response[1] == 2:
+            if self.session is None:
+                return None
+            raw = self.crypt(raw, decrypt=True)
+        return pb.Command.FromString(raw)
+
+    async def install_face(self, face_id, name, data):
+        if not isinstance(self.transport, NativeSpp):
+            raise ValueError('上传状态表盘需要经典蓝牙 SPP')
+        if self.info != {'model':'M2345B1', 'firmware':'3.1.35'}:
+            raise ValueError('随附表盘仅支持已适配的 M2345B1 固件 3.1.35')
+        for face in await self.faces():
+            if face['id'] == face_id:
+                if face['name'] == name:
+                    return
+                raise ValueError(f'手环已使用表盘 ID {face_id}')
+        prepare = pb.Command(type=4, subtype=4)
+        prepare.watchface.watchfaceInstallStart.id = face_id
+        prepare.watchface.watchfaceInstallStart.size = len(data)
+        response = await self.request(prepare)
+        if not response.watchface.HasField('installStatus'):
+            raise RuntimeError(f'手环未返回 {name} 的安装许可')
+        status = response.watchface.installStatus
+        if status == 7:
+            raise RuntimeError('手环已达表盘数量上限，请先腾出表盘位置（设备状态 7）')
+        if status != 0:
+            raise RuntimeError(f'手环未批准安装 {name}，状态 {status}')
+        digest = hashlib.md5(data, usedforsecurity=False).digest()
+        upload = pb.Command(type=22, subtype=0)
+        upload.dataUpload.dataUploadRequest.type = 16
+        upload.dataUpload.dataUploadRequest.md5sum = digest
+        upload.dataUpload.dataUploadRequest.size = len(data)
+        ack = (await self.request(upload)).dataUpload.dataUploadAck
+        if ack.md5sum != digest or ack.unknown2 or ack.resumePosition:
+            raise RuntimeError('手环未确认表盘上传请求')
+        body = b'\x00\x10' + digest + struct.pack('<I', len(data)) + data
+        body += struct.pack('<I', zlib.crc32(body))
+        chunk_size = min(963, (ack.chunkSize or 969) - 6)
+        if chunk_size <= 0:
+            raise RuntimeError('手环返回了无效的上传分块大小')
+        total = (len(body) + chunk_size - 1) // chunk_size
+        for index in range(total):
+            chunk = body[index * chunk_size:(index + 1) * chunk_size]
+            await self.send_data(b'\x02\x01' + struct.pack('<HH', total, index + 1) + chunk)
+            deadline = asyncio.get_running_loop().time() + .07
+            while (remaining := deadline - asyncio.get_running_loop().time()) > 0:
+                try:
+                    packet = await self.transport.receive(remaining)
+                except TimeoutError:
+                    break
+                await self.receive_command(*packet)
+        for _ in range(5):
+            await asyncio.sleep(.6)
+            if any(face['id'] == face_id and face['name'] == name for face in await self.faces()):
+                return
+        raise RuntimeError(f'手环未读回确认 {name} 安装成功')
     async def battery(self):
         return (await self.request(pb.Command(type=2, subtype=1))).system.power.battery.level
     async def faces(self):
